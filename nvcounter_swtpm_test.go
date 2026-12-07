@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,10 +99,13 @@ func startSwtpmRec(t *testing.T) (*TPM, *recorder) {
 		t.Skip("swtpm not installed")
 	}
 	cmdPort, platPort := freePort(t), freePort(t)
-	cmd := exec.Command(bin, "socket", "--tpm2", "--tpmstate", "dir="+t.TempDir(),
+	caps, _ := exec.Command(bin, "socket", "--tpm2", "--print-capabilities").Output()
+	args := append([]string{"socket", "--tpm2", "--tpmstate", "dir=" + t.TempDir(),
 		"--server", fmt.Sprintf("type=tcp,port=%d", cmdPort),
 		"--ctrl", fmt.Sprintf("type=tcp,port=%d", platPort),
-		"--flags", "startup-clear", "--log", "level=1")
+		"--flags", "startup-clear", "--log", "level=1"}, seccompArgs(string(caps))...)
+	cmd := exec.Command(bin, args...)
+	cmd.Stderr = os.Stderr // swtpm's own log lines, for a CI failure to explain itself
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +129,25 @@ func startSwtpmRec(t *testing.T) (*TPM, *recorder) {
 	// startup-clear already started it; a second Startup is TPM_RC_INITIALIZE.
 	_ = tpm.Startup(uint16(common.SUClear))
 	return tpm, rec
+}
+
+// seccompArgs turns the seccomp filter off when this swtpm has one: it fails
+// under qemu-user (the emulated CI arches), and a test TPM on loopback needs
+// no syscall filter. Builds without seccomp (Homebrew) reject the flag.
+func seccompArgs(caps string) []string {
+	if strings.Contains(caps, "cmdarg-seccomp") {
+		return []string{"--seccomp", "action=none"}
+	}
+	return nil
+}
+
+func TestSeccompArgs(t *testing.T) {
+	if a := seccompArgs(`{ "features": [ "cmdarg-seccomp", "tpm-send-command-header" ] }`); len(a) != 2 || a[0] != "--seccomp" {
+		t.Fatalf("with seccomp: %v", a)
+	}
+	if a := seccompArgs(`{ "features": [ "tpm-send-command-header" ] }`); a != nil {
+		t.Fatalf("without seccomp: %v", a)
+	}
 }
 
 func rcOf(err error) uint32 {

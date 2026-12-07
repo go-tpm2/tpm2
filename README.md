@@ -63,6 +63,30 @@ priv, pub, _, _ := tpm.SealToPCR(parent, secret, sel, pcrValues)
 got, err := tpm.UnsealWithPCR(parent, priv, pub, sel, nonceCaller)
 ```
 
+### Unseal without the secret crossing the bus in clear (v0.13.0)
+
+```go
+primary, pub, _ := tpm.CreateLegacyStoragePrimary(tpm2.AlgECC) // or AlgRSA (systemd's legacy templates)
+defer tpm.FlushContext(primary)
+// Load, PolicyPCR, compare the policy digest, then Unseal over a salted
+// AES-128-CFB HMAC session; the response HMAC is verified. Every transient
+// handle is flushed. A changed PCR state returns tpm2.ErrPolicyMismatch
+// BEFORE any unseal is attempted. An empty selection (no PCR policy, as
+// systemd seals with a zero mask) skips PolicyPCR and compares the session
+// digest, 32 zero bytes, with policyDigest.
+secret, err := tpm.UnsealSalted(primary, pub, priv, sealedPub, sel, policyDigest)
+```
+
+Also: `ReadPublic` (persistent keys such as the SRK), `StartSaltedSession`
+(ECDH+KDFe for ECC parents, OAEP for RSA parents) and `UnsealEncrypted`.
+
+Security limit: the salt is encrypted to the parent's public key as read from
+the TPM, so the session protects the secret against passive observation of the
+bus, not against an active interposer that substitutes that key (the same limit
+as systemd's legacy TPM2 path without a PIN). The early policy-digest check is
+advisory: the TPM itself enforces the policy at Unseal. Salt, session keys and
+the plaintext are not wiped from Go memory.
+
 ### Credential activation (attestation identity)
 
 ```go
