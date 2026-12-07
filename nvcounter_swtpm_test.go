@@ -101,7 +101,10 @@ func startSwtpmRec(t *testing.T) (*TPM, *recorder) {
 	cmd := exec.Command(bin, "socket", "--tpm2", "--tpmstate", "dir="+t.TempDir(),
 		"--server", fmt.Sprintf("type=tcp,port=%d", cmdPort),
 		"--ctrl", fmt.Sprintf("type=tcp,port=%d", platPort),
-		"--flags", "startup-clear", "--log", "level=1")
+		"--flags", "startup-clear", "--log", "level=1",
+		// seccomp_load fails under qemu-user (the emulated CI arches); a test
+		// TPM on loopback needs no syscall filter.
+		"--seccomp", "action=none")
 	cmd.Stderr = os.Stderr // swtpm's own log lines, for a CI failure to explain itself
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
