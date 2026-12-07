@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 
 	"github.com/go-tpm2/common"
@@ -52,6 +53,27 @@ const (
 	// legitimate one (RSA-4096 with all fields) is far below it.
 	maxPublicSize = 2048
 )
+
+// Seams for tests: the entropy source and the two primitives whose failure
+// cannot be provoked with valid inputs. Production values never change.
+var (
+	randReader   io.Reader = rand.Reader
+	ecdhShared             = func(k *ecdh.PrivateKey, p *ecdh.PublicKey) ([]byte, error) { return k.ECDH(p) }
+	ecdhGenerate           = func() (*ecdh.PrivateKey, error) { return ecdh.P256().GenerateKey(rand.Reader) }
+	oaepEncrypt            = func(pub *rsa.PublicKey, msg []byte) ([]byte, error) {
+		return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, msg, []byte("SECRET\x00"))
+	}
+	newAES = aes.NewCipher
+)
+
+// randBytes returns n bytes from randReader.
+func randBytes(n int) ([]byte, error) {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(randReader, b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
 
 // ErrPolicyMismatch is returned by UnsealSalted when the policy digest a
 // policy session reaches for the requested PCRs differs from the digest the
@@ -261,11 +283,11 @@ func (tpm *TPM) StartSaltedSession(primary uint32, primaryPublic []byte) (*HMACS
 		if err != nil {
 			return nil, fmt.Errorf("tpm2: bad primary public key: %w", err)
 		}
-		eph, err := curve.GenerateKey(rand.Reader)
+		eph, err := ecdhGenerate()
 		if err != nil {
 			return nil, err
 		}
-		z, err := eph.ECDH(peer)
+		z, err := ecdhShared(eph, peer)
 		if err != nil {
 			return nil, err
 		}
@@ -276,19 +298,19 @@ func (tpm *TPM) StartSaltedSession(primary uint32, primaryPublic []byte) (*HMACS
 		pt = append(pt, common.MarshalTPM2B(ey)...)
 		encSalt = common.MarshalTPM2B(pt)
 	} else {
-		salt = make([]byte, sha256.Size)
-		if _, err := rand.Read(salt); err != nil {
+		salt, err = randBytes(sha256.Size)
+		if err != nil {
 			return nil, err
 		}
-		ct, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, rsaPub, salt, []byte("SECRET\x00"))
+		ct, err := oaepEncrypt(rsaPub, salt)
 		if err != nil {
 			return nil, err
 		}
 		encSalt = common.MarshalTPM2B(ct)
 	}
 
-	nonceCaller := make([]byte, sha256.Size)
-	if _, err := rand.Read(nonceCaller); err != nil {
+	nonceCaller, err := randBytes(sha256.Size)
+	if err != nil {
 		return nil, err
 	}
 	body := common.PutU32(nil, primary) // tpmKey
@@ -337,8 +359,8 @@ func padTo(b []byte, n int) []byte {
 // verified and the secret decrypted. Both sessions stay alive on return
 // (continueSession) unless the command fails; callers flush them.
 func (tpm *TPM) UnsealEncrypted(item uint32, itemName []byte, policy uint32, enc *HMACSession) ([]byte, error) {
-	newNonce := make([]byte, sha256.Size)
-	if _, err := rand.Read(newNonce); err != nil {
+	newNonce, err := randBytes(sha256.Size)
+	if err != nil {
 		return nil, err
 	}
 	attrs := sessionContinue | sessionEncrypt
@@ -424,7 +446,7 @@ func (tpm *TPM) UnsealEncrypted(item uint32, itemName []byte, policy uint32, enc
 		return nil, err
 	}
 	kiv := KDFa(enc.key, "CFB", nonceTPM, newNonce, 256)
-	blk, err := aes.NewCipher(kiv[:16])
+	blk, err := newAES(kiv[:16])
 	if err != nil {
 		return nil, err
 	}
@@ -470,8 +492,8 @@ func (tpm *TPM) unsealOnce(primary uint32, primaryPublic []byte, item uint32, na
 		return nil, err
 	}
 	defer func() { _ = tpm.FlushContext(enc.Handle) }()
-	nc := make([]byte, sha256.Size)
-	if _, err := rand.Read(nc); err != nil {
+	nc, err := randBytes(sha256.Size)
+	if err != nil {
 		return nil, err
 	}
 	ps, _, err := tpm.StartAuthSession(nc)
