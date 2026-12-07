@@ -80,6 +80,13 @@ secret, err := tpm.UnsealSalted(primary, pub, priv, sealedPub, sel, policyDigest
 Also: `ReadPublic` (persistent keys such as the SRK), `StartSaltedSession`
 (ECDH+KDFe for ECC parents, OAEP for RSA parents) and `UnsealEncrypted`.
 
+Security limit: the salt is encrypted to the parent's public key as read from
+the TPM, so the session protects the secret against passive observation of the
+bus, not against an active interposer that substitutes that key (the same limit
+as systemd's legacy TPM2 path without a PIN). The early policy-digest check is
+advisory: the TPM itself enforces the policy at Unseal. Salt, session keys and
+the plaintext are not wiped from Go memory.
+
 ### Credential activation (attestation identity)
 
 ```go

@@ -364,7 +364,7 @@ func padTo(b []byte, n int) []byte {
 // sessions: policy (already driven to the object's policy) authorises, and
 // enc (a salted HMAC session) encrypts the response. The response HMAC is
 // verified and the secret decrypted. Both sessions stay alive on return
-// (continueSession) unless the command fails; callers flush them.
+// (continueSession); callers flush them on every path, success or failure.
 func (tpm *TPM) UnsealEncrypted(item uint32, itemName []byte, policy uint32, enc *HMACSession) ([]byte, error) {
 	newNonce, err := randBytes(sha256.Size)
 	if err != nil {
