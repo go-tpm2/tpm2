@@ -102,6 +102,7 @@ func startSwtpmRec(t *testing.T) (*TPM, *recorder) {
 		"--server", fmt.Sprintf("type=tcp,port=%d", cmdPort),
 		"--ctrl", fmt.Sprintf("type=tcp,port=%d", platPort),
 		"--flags", "startup-clear", "--log", "level=1")
+	cmd.Stderr = os.Stderr // swtpm's own log lines, for a CI failure to explain itself
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
