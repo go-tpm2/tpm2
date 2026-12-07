@@ -63,6 +63,21 @@ priv, pub, _, _ := tpm.SealToPCR(parent, secret, sel, pcrValues)
 got, err := tpm.UnsealWithPCR(parent, priv, pub, sel, nonceCaller)
 ```
 
+### Unseal without the secret crossing the bus in clear (v0.13.0)
+
+```go
+primary, pub, _ := tpm.CreateLegacyStoragePrimary(tpm2.AlgECC) // or AlgRSA (systemd's legacy templates)
+defer tpm.FlushContext(primary)
+// Load, PolicyPCR, compare the policy digest, then Unseal over a salted
+// AES-128-CFB HMAC session; the response HMAC is verified. Every transient
+// handle is flushed. A changed PCR state returns tpm2.ErrPolicyMismatch
+// BEFORE any unseal is attempted.
+secret, err := tpm.UnsealSalted(primary, pub, priv, sealedPub, sel, policyDigest)
+```
+
+Also: `ReadPublic` (persistent keys such as the SRK), `StartSaltedSession`
+(ECDH+KDFe for ECC parents, OAEP for RSA parents) and `UnsealEncrypted`.
+
 ### Credential activation (attestation identity)
 
 ```go
