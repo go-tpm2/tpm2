@@ -126,6 +126,17 @@ func (m *mutTransport) Send(cmd []byte) ([]byte, error) {
 	return rsp, nil
 }
 
+// countTransport counts the commands it forwards.
+type countTransport struct {
+	inner common.Transport
+	n     int
+}
+
+func (c *countTransport) Send(cmd []byte) ([]byte, error) {
+	c.n++
+	return c.inner.Send(cmd)
+}
+
 // flushAllExcept flushes every transient object and session but keep.
 func flushAllExcept(t *testing.T, tpm *TPM, keep ...uint32) {
 	t.Helper()
@@ -188,13 +199,14 @@ func TestUnsealSaltedFaultInjection(t *testing.T) {
 			t.Fatalf("%s probe: %v hits %d", step.name, err, mt.hits)
 		}
 		bodyLen := mt.bodyLen
-		for _, mode := range []string{"err", "rc"} {
-			if _, err := run(step.cc, step.nth, false, mode, 0); err == nil {
-				t.Fatalf("%s/%s: no error", step.name, mode)
-			}
-			if mt.hits != 1 {
-				t.Fatalf("%s/%s: hits %d", step.name, mode, mt.hits)
-			}
+		// The error of the failing step itself comes back, not a later
+		// step's complaint about the state it left.
+		if _, err := run(step.cc, step.nth, false, "err", 0); !errors.Is(err, errInjected) || mt.hits != 1 {
+			t.Fatalf("%s/err: %v, hits %d", step.name, err, mt.hits)
+		}
+		var rcErr *TPMError
+		if _, err := run(step.cc, step.nth, false, "rc", 0); !errors.As(err, &rcErr) || rcErr.RC != 0x101 || mt.hits != 1 {
+			t.Fatalf("%s/rc: %v, hits %d", step.name, err, mt.hits)
 		}
 		for k := 0; k < bodyLen; k++ {
 			got, err := run(step.cc, step.nth, false, "trunc", k)
@@ -220,8 +232,10 @@ func TestUnsealSaltedFaultInjection(t *testing.T) {
 	}
 
 	// Not even a name can be computed from a garbage public area.
-	if _, err := tpm.UnsealSalted(primary, pub, priv, []byte{1}, sel, policy); err == nil {
-		t.Fatal("garbage public area accepted")
+	// Nothing reaches the TPM.
+	ct := &countTransport{inner: real}
+	if _, err := New(ct).UnsealSalted(primary, pub, priv, []byte{1}, sel, policy); err == nil || ct.n != 0 {
+		t.Fatalf("garbage public area: %v, %d commands sent", err, ct.n)
 	}
 
 	// Entropy failure while starting the sessions.
@@ -234,6 +248,32 @@ func TestUnsealSaltedFaultInjection(t *testing.T) {
 		if hs, _ := tpm.GetHandles(h, 64); len(hs) != 0 {
 			t.Fatalf("sessions leaked: %x", hs)
 		}
+	}
+}
+
+// TestUnsealSaltedEmptyPCRSet: a secret sealed with no PCR at all (systemd
+// --tpm2-pcrs=) has the all-zero policy digest and no PolicyPCR in it; sending
+// PolicyPCR for an empty selection would break the unseal.
+func TestUnsealSaltedEmptyPCRSet(t *testing.T) {
+	tpm, _ := startSwtpmRec(t)
+	primary, pub, err := tpm.CreateLegacyStoragePrimary(AlgECC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := make([]byte, sha256.Size)
+	secret := []byte("sealed to nothing")
+	priv, spub, err := tpm.Create(primary, secret, zero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tpm.UnsealSalted(primary, pub, priv, spub, nil, zero)
+	if err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("empty selection: %q, %v", got, err)
+	}
+	// A recorded policy that is not the zero digest is still refused.
+	other := bytes.Repeat([]byte{1}, sha256.Size)
+	if _, err := tpm.UnsealSalted(primary, pub, priv, spub, nil, other); !errors.Is(err, ErrPolicyMismatch) {
+		t.Fatalf("wrong digest: %v", err)
 	}
 }
 
@@ -393,8 +433,9 @@ func TestParseStorageKey(t *testing.T) {
 	}
 	full := rsaPublicBytes(true, true, 2048, 0, mod)
 	for k := 0; k < len(full); k++ {
-		if _, _, _, _, err := parseStorageKey(full[:k]); err == nil {
-			t.Fatalf("RSA cut at %d accepted", k)
+		// Truncation is reported as such, not as an implausible key.
+		if _, _, _, _, err := parseStorageKey(full[:k]); !errors.Is(err, common.ErrShortBuffer) {
+			t.Fatalf("RSA cut at %d: %v", k, err)
 		}
 	}
 	for _, tc := range []struct {
@@ -474,13 +515,16 @@ func TestStartSaltedSessionFailures(t *testing.T) {
 		t.Fatalf("oaep: %v", err)
 	}
 	// Entropy: the RSA salt, then the nonce, in each branch.
-	swap[io.Reader](t, &randReader, &budgetReader{n: 0})
-	if _, err := newTPM().StartSaltedSession(0x80000000, rsaPub); !errors.Is(err, errInjected) {
-		t.Fatalf("rsa salt entropy: %v", err)
-	}
+	// No entropy: the salt fails first, and nothing is encrypted with it.
+	oaepCalls := 0
 	swap(t, &oaepEncrypt, func(pub *rsa.PublicKey, msg []byte) ([]byte, error) {
+		oaepCalls++
 		return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, msg, []byte("SECRET\x00"))
 	})
+	swap[io.Reader](t, &randReader, &budgetReader{n: 0})
+	if _, err := newTPM().StartSaltedSession(0x80000000, rsaPub); !errors.Is(err, errInjected) || oaepCalls != 0 {
+		t.Fatalf("rsa salt entropy: %v, %d encryptions", err, oaepCalls)
+	}
 	swap[io.Reader](t, &randReader, &budgetReader{n: 32})
 	if _, err := newTPM().StartSaltedSession(0x80000000, rsaPub); !errors.Is(err, errInjected) {
 		t.Fatalf("rsa nonce entropy: %v", err)
@@ -637,6 +681,7 @@ func TestUnsealEncryptedBranches(t *testing.T) {
 	if _, err := unseal(newFakeUnseal(mkEnc(), secret)); !errors.Is(err, errInjected) {
 		t.Fatalf("cipher: %v", err)
 	}
+	swap(t, &newAES, aes.NewCipher) // the entropy failure must be the only one in play
 	swap[io.Reader](t, &randReader, &budgetReader{n: 0})
 	if _, err := unseal(newFakeUnseal(mkEnc(), secret)); !errors.Is(err, errInjected) {
 		t.Fatalf("entropy: %v", err)

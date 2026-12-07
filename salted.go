@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -66,6 +67,49 @@ var (
 	newAES = aes.NewCipher
 )
 
+// cursor reads big-endian TPM structures with a sticky error: the first read
+// past the end poisons it, so one check after a whole sequence covers every
+// step and no step needs a guard of its own. Sizes are uint32 so a length
+// field cannot overflow int on a 32-bit platform.
+type cursor struct {
+	b   []byte
+	err error
+}
+
+func (c *cursor) take(n uint32) []byte {
+	if uint64(n) > uint64(len(c.b)) {
+		c.err = common.ErrShortBuffer
+		c.b = nil
+		return nil
+	}
+	r := c.b[:n:n]
+	c.b = c.b[n:]
+	return r
+}
+
+// The fixed-width readers copy into a zeroed array, so a short read yields 0
+// without a branch; the error is in c.err.
+func (c *cursor) u8() uint8 {
+	var v [1]byte
+	copy(v[:], c.take(1))
+	return v[0]
+}
+
+func (c *cursor) u16() uint16 {
+	var v [2]byte
+	copy(v[:], c.take(2))
+	return binary.BigEndian.Uint16(v[:])
+}
+
+func (c *cursor) u32() uint32 {
+	var v [4]byte
+	copy(v[:], c.take(4))
+	return binary.BigEndian.Uint32(v[:])
+}
+
+// tpm2b reads a TPM2B (u16 size, body).
+func (c *cursor) tpm2b() []byte { return c.take(uint32(c.u16())) }
+
 // randBytes returns n bytes from randReader.
 func randBytes(n int) ([]byte, error) {
 	b := make([]byte, n)
@@ -92,17 +136,10 @@ func (tpm *TPM) ReadPublic(handle uint32) (public, name, qualifiedName []byte, e
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	pub, rest, err := common.UnmarshalTPM2B(rp)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	nm, rest, err := common.UnmarshalTPM2B(rest)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	qn, _, err := common.UnmarshalTPM2B(rest)
-	if err != nil {
-		return nil, nil, nil, err
+	c := cursor{b: rp}
+	pub, nm, qn := c.tpm2b(), c.tpm2b(), c.tpm2b()
+	if c.err != nil {
+		return nil, nil, nil, c.err
 	}
 	return append([]byte(nil), pub...), append([]byte(nil), nm...), append([]byte(nil), qn...), nil
 }
@@ -155,17 +192,13 @@ func (tpm *TPM) CreateLegacyStoragePrimary(alg uint16) (handle uint32, public []
 	if err != nil {
 		return 0, nil, err
 	}
-	h, ok := common.GetU32(rp, 0)
-	if !ok {
-		return 0, nil, common.ErrShortBuffer
-	}
-	if _, ok := common.GetU32(rp, 4); !ok {
-		return 0, nil, common.ErrShortBuffer
-	}
-	pub, _, err := common.UnmarshalTPM2B(rp[8:])
-	if err != nil {
-		_ = tpm.FlushContext(h)
-		return 0, nil, err
+	c := cursor{b: rp}
+	h := c.u32()
+	c.u32() // parameterSize
+	pub := c.tpm2b()
+	if c.err != nil {
+		_ = tpm.FlushContext(h) // h is 0 when the reply was too short to hold it
+		return 0, nil, c.err
 	}
 	return h, append([]byte(nil), pub...), nil
 }
@@ -213,49 +246,23 @@ func parseStorageKey(public []byte) (isECC bool, ecdhPub []byte, rsaPub *rsa.Pub
 
 // parseRSAPublic walks a TPMT_PUBLIC of an RSA key to modulus and exponent.
 func parseRSAPublic(b []byte) (*rsa.PublicKey, error) {
-	off := 4 // type, nameAlg
-	if _, ok := common.GetU32(b, off); !ok {
-		return nil, common.ErrShortBuffer
+	c := cursor{b: b}
+	c.take(4 + 4) // type, nameAlg, objectAttributes
+	c.tpm2b()     // authPolicy
+	if sym := c.u16(); sym != algNull {
+		c.take(4) // keyBits, mode
 	}
-	off += 4
-	_, after, err := common.UnmarshalTPM2B(b[off:]) // authPolicy
-	if err != nil {
-		return nil, err
+	if scheme := c.u16(); scheme != algNull {
+		c.take(2) // hash
 	}
-	p := after
-	po := 0
-	sym, ok := common.GetU16(p, po)
-	if !ok {
-		return nil, common.ErrShortBuffer
+	bits := c.u16()
+	exp := c.u32()
+	mod := c.tpm2b()
+	if c.err != nil {
+		return nil, c.err
 	}
-	po += 2
-	if sym != algNull {
-		po += 4
-	}
-	scheme, ok := common.GetU16(p, po)
-	if !ok {
-		return nil, common.ErrShortBuffer
-	}
-	po += 2
-	if scheme != algNull {
-		po += 2
-	}
-	bits, ok := common.GetU16(p, po)
-	if !ok {
-		return nil, common.ErrShortBuffer
-	}
-	po += 2
-	exp, ok := common.GetU32(p, po)
-	if !ok {
-		return nil, common.ErrShortBuffer
-	}
-	po += 4
 	if exp == 0 {
 		exp = 65537
-	}
-	mod, _, err := common.UnmarshalTPM2B(p[po:])
-	if err != nil {
-		return nil, err
 	}
 	if bits < 1024 || bits > 4096 || len(mod) != int(bits)/8 {
 		return nil, errors.New("tpm2: implausible RSA public key")
@@ -391,37 +398,18 @@ func (tpm *TPM) UnsealEncrypted(item uint32, itemName []byte, policy uint32, enc
 	if err != nil {
 		return nil, err
 	}
-	psz, ok := common.GetU32(rp, 0)
-	if !ok || uint64(psz) > uint64(len(rp)-4) {
-		return nil, common.ErrShortBuffer
-	}
-	params := rp[4 : 4+int(psz)]
-	auths := rp[4+int(psz):]
+	c := cursor{b: rp}
+	params := c.take(c.u32())
 	// Session 0 (policy): nonce, attributes, hmac.
-	_, auths, err = common.UnmarshalTPM2B(auths)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) < 1 {
-		return nil, common.ErrShortBuffer
-	}
-	auths = auths[1:]
-	_, auths, err = common.UnmarshalTPM2B(auths)
-	if err != nil {
-		return nil, err
-	}
+	c.tpm2b()
+	c.u8()
+	c.tpm2b()
 	// Session 1 (encryption).
-	nonceTPM, auths, err := common.UnmarshalTPM2B(auths)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) < 1 {
-		return nil, common.ErrShortBuffer
-	}
-	rattrs := auths[0]
-	gotHMAC, _, err := common.UnmarshalTPM2B(auths[1:])
-	if err != nil {
-		return nil, err
+	nonceTPM := c.tpm2b()
+	rattrs := c.u8()
+	gotHMAC := c.tpm2b()
+	if c.err != nil {
+		return nil, c.err
 	}
 	rph := sha256.New()
 	rph.Write(common.PutU32(nil, 0)) // response code: success
@@ -501,8 +489,12 @@ func (tpm *TPM) unsealOnce(primary uint32, primaryPublic []byte, item uint32, na
 		return nil, err
 	}
 	defer func() { _ = tpm.FlushContext(ps) }()
-	if err := tpm.PolicyPCR(ps, sel); err != nil {
-		return nil, err
+	// systemd seals with no PolicyPCR at all when the PCR mask is empty
+	// (tpm2_policy_pcr skips a zero mask), so the policy digest stays zero.
+	if len(sel) > 0 {
+		if err := tpm.PolicyPCR(ps, sel); err != nil {
+			return nil, err
+		}
 	}
 	got, err := tpm.PolicyGetDigest(ps)
 	if err != nil {

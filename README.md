@@ -71,7 +71,9 @@ defer tpm.FlushContext(primary)
 // Load, PolicyPCR, compare the policy digest, then Unseal over a salted
 // AES-128-CFB HMAC session; the response HMAC is verified. Every transient
 // handle is flushed. A changed PCR state returns tpm2.ErrPolicyMismatch
-// BEFORE any unseal is attempted.
+// BEFORE any unseal is attempted. An empty selection (no PCR policy, as
+// systemd seals with a zero mask) skips PolicyPCR and compares the session
+// digest, 32 zero bytes, with policyDigest.
 secret, err := tpm.UnsealSalted(primary, pub, priv, sealedPub, sel, policyDigest)
 ```
 
