@@ -136,8 +136,9 @@ jobs:
         run: |
           docker run --rm --platform linux/${{ matrix.arch }} \
             -e QEMU_CPU=${{ matrix.qemu }} \
+            -e TPM2_REQUIRE_SWTPM=1 \
             -v /tmp:/t ${{ matrix.image }} \
-            /t/cov.test -test.v -test.coverprofile=/t/cov.out
+            sh -c 'apt-get update -qq && apt-get install -y -qq swtpm >/dev/null && /t/cov.test -test.v -test.coverprofile=/t/cov.out'
           go tool cover -func=/tmp/cov.out
           pct=$(go tool cover -func=/tmp/cov.out | tail -n 1 | awk '{print $3}' | tr -d '%')
           echo "total coverage: ${pct}%"
